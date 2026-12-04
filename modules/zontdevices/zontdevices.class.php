@@ -356,7 +356,7 @@ class zontdevices extends module
         }
         if (isset($res['ok']) && !$res['ok']) {
             if (!empty($res['error_ui'])) {
-                $this->last_error = (string)$res['error_ui'];
+                $this->last_error = is_array($res['error_ui']) ? implode('; ', $res['error_ui']) : (string)$res['error_ui'];
             } elseif (!empty($res['error'])) {
                 $this->last_error = (string)$res['error'];
             } else {
@@ -410,7 +410,7 @@ class zontdevices extends module
 
         // system name => value handling ('int' - integer counter, 'temperature' - fractional temperature)
         $fields = array(
-            'power' => '',
+            'power' => 'int',
             'fail' => 'int',
             'boiler_work_time' => 'int',
             'target_temp' => 'temperature',
@@ -419,15 +419,36 @@ class zontdevices extends module
 
         $commands = array();
         foreach ($fields as $key => $kind) {
-            if (!isset($work[$key][0][1])) {
+            if (empty($work[$key]) || !is_array($work[$key])) {
+                continue;
+            }
+            $timestamp = 0;
+            $latest = 0;
+            $value = null;
+            foreach ($work[$key] as $point) {
+                if (!is_array($point) || !isset($point[0]) || !is_int($point[0])) {
+                    continue;
+                }
+                if ($point[0] > 0) {
+                    $timestamp = $point[0];
+                } elseif ($timestamp > 0) {
+                    $timestamp -= $point[0];
+                }
+                if ($timestamp > 0 && $timestamp >= $latest && array_key_exists(1, $point)) {
+                    $latest = $timestamp;
+                    $value = $point[1];
+                }
+            }
+            if (!is_scalar($value)) {
                 continue;
             }
             $command = array();
             $command['SYSTEM'] = $key;
+            $command['UPDATED'] = date('Y-m-d H:i:s', $latest);
             if ($kind == 'int') {
-                $command['VALUE'] = (int)$work[$key][0][1];
+                $command['VALUE'] = (int)$value;
             } else {
-                $command['VALUE'] = $work[$key][0][1];
+                $command['VALUE'] = $value;
             }
             if ($kind == 'temperature') {
                 $command['VALUE_TYPE'] = 'temperature';
@@ -450,6 +471,10 @@ class zontdevices extends module
         $device_rec = SQLSelectOne("SELECT * FROM zontdevices WHERE SERIAL_ID='" . DBSafe($data['id']) . "'");
         if (!is_array($device_rec)) {
             $device_rec = array();
+        }
+        if (!empty($device_rec['ID']) && !empty($data['device_type']['code']) && $device_rec['DEVICE_TYPE'] !== $data['device_type']['code']) {
+            $device_rec['DEVICE_TYPE'] = $data['device_type']['code'];
+            SQLUpdate('zontdevices', $device_rec);
         }
         if (empty($device_rec['ID'])) {
             $device_rec['SERIAL_ID'] = $data['id'];
@@ -474,10 +499,10 @@ class zontdevices extends module
             }
         }
 
-        if (isset($has['has_gsm_balance']) && isset($data['balance']['value'])) {
+        if (isset($data['io']['balance-value']) || (isset($has['has_gsm_balance']) && isset($data['balance']['value']))) {
             $command = array();
             $command['SYSTEM'] = 'gsm_balance';
-            $command['VALUE'] = $data['balance']['value'];
+            $command['VALUE'] = $data['io']['balance-value'] ?? $data['balance']['value'];
             $commands[] = $command;
         }
 
@@ -668,7 +693,7 @@ class zontdevices extends module
     {
         $raw = (isset($_GET['raw']) && $_GET['raw']) ? 1 : 0;
 
-        $data = $this->requestZontAPI('/api/devices');
+        $data = $this->requestZontAPI('/api/devices', array('load_io' => true));
         if ($raw) {
             dprint($data, false);
         }
@@ -681,8 +706,6 @@ class zontdevices extends module
             }
             return false;
         }
-        $this->storeLastError('');
-
         $requests = array();
         foreach ($data['devices'] as $device) {
             if (!is_array($device) || !isset($device['id'])) {
@@ -705,6 +728,7 @@ class zontdevices extends module
         }
 
         if (!count($requests)) {
+            $this->storeLastError('');
             if ($raw) {
                 dprint('No devices with reported data');
             }
@@ -717,14 +741,21 @@ class zontdevices extends module
             return true;
         }
         if (!is_array($data) || !isset($data['responses']) || !is_array($data['responses'])) {
-            // detailed data is optional, the device list has already been processed
-            return true;
+            $this->storeLastError($this->last_error ?: 'Device history is not available');
+            return false;
         }
-        foreach ($data['responses'] as $response) {
+        $errors = array();
+        foreach ($requests as $index => $request) {
+            $response = $data['responses'][$index] ?? null;
+            if (empty($response['ok']) || ($response['device_id'] ?? null) != $request['device_id']) {
+                $detail = $response['error_ui'] ?? $response['error'] ?? 'Missing or invalid response';
+                $errors[] = $request['device_id'] . ': ' . (is_array($detail) ? implode('; ', $detail) : $detail);
+                continue;
+            }
             $this->processDeviceDataResponse($response);
         }
-
-        return true;
+        $this->storeLastError(implode('; ', $errors));
+        return empty($errors);
     }
 
     /**
@@ -744,16 +775,22 @@ class zontdevices extends module
         }
 
         $data = array();
-        $data['device_id'] = isset($device_rec['SERIAL_ID']) ? $device_rec['SERIAL_ID'] : '';
+        $data['device_id'] = (int)($device_rec['SERIAL_ID'] ?? 0);
         if ($system == 'gtw_mode') {
             $data[$system]['current'] = $value;
             $data[$system]['old'] = $value;
+        } elseif ($system === 'thermostat_ext_mode') {
+            if (filter_var($value, FILTER_VALIDATE_INT) === false || (int)$value < 0) {
+                $this->storeLastError('Invalid thermostat mode number');
+                return false;
+            }
+            $data[$system] = (int)$value;
         } else {
             $data[$system] = $value;
         }
 
         $result = $this->requestZontAPI('/api/update_device', $data);
-        if (!is_array($result) || (isset($result['ok']) && !$result['ok'])) {
+        if (($result['ok'] ?? false) !== true) {
             $error = ($this->last_error !== '') ? $this->last_error : 'Command was rejected by ZONT API';
             $this->storeLastError($error);
             return false;
