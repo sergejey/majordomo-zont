@@ -60,7 +60,16 @@
    //dataset2
    global $delete_id;
    if (!empty($delete_id)) {
-    SQLExec("DELETE FROM zontcommands WHERE ID='".(int)$delete_id."'");
+    $item=SQLSelectOne("SELECT * FROM zontcommands WHERE DEVICE_ID=".$id." AND ID=".(int)$delete_id);
+    if (!empty($item['ID'])) {
+     SQLExec("DELETE FROM zontcommands WHERE DEVICE_ID=".$id." AND ID=".(int)$item['ID']);
+     if (!empty($item['LINKED_OBJECT']) && !empty($item['LINKED_PROPERTY'])) {
+      $remaining=SQLSelectOne("SELECT ID FROM zontcommands WHERE LINKED_OBJECT='".DBSafe($item['LINKED_OBJECT'])."' AND LINKED_PROPERTY='".DBSafe($item['LINKED_PROPERTY'])."'");
+      if (empty($remaining['ID'])) {
+       removeLinkedProperty($item['LINKED_OBJECT'], $item['LINKED_PROPERTY'], $this->name);
+      }
+     }
+    }
    }
    $properties=array();
    if (!empty($rec['ID'])) {
@@ -114,13 +123,16 @@
    $out['PROPERTIES']=$properties;
 
       if (count($to_set)>0) {
+          $all_sent=true;
           foreach($to_set as $k=>$v) {
               $property=SQLSelectOne("SELECT * FROM zontcommands WHERE DEVICE_ID=".(int)$rec['ID']." AND ID=".(int)$k);
               if (is_array($property) && !empty($property['ID'])) {
-                  $this->writeDeviceCommand($rec,$property,$v);
+                  if (!$this->writeDeviceCommand($rec,$property,$v)) {
+                      $all_sent=false;
+                  }
               }
           }
-          $this->redirect("?view_mode=".$this->view_mode."&id=".(int)$rec['ID']."&tab=".$this->tab."&refresh=1");
+          $this->redirect("?view_mode=".$this->view_mode."&id=".(int)$rec['ID']."&tab=".$this->tab.($all_sent ? "&refresh=1" : ""));
           return;
       }
 
